@@ -465,6 +465,167 @@ def locate_text_lines_with_tesseract(
     return matches
 
 
+def _normalize_choice_weight(
+    image: Image.Image,
+    choices: dict[str, list[tuple[int, int, int, int]]],
+    answers: list[str],
+) -> None:
+    """Compare stroke thickness to the regular choices on the same image."""
+    layers = {}
+    for letter, boxes in choices.items():
+        samples = []
+        for left, top, right, bottom in boxes:
+            box = (max(0, left - 2), max(0, top - 2), min(image.width, right + 2), min(image.height, bottom + 2))
+            crop = image.crop(box)
+            lighter = crop.filter(ImageFilter.MaxFilter(3))
+            ink = sum(crop.convert("L").histogram()[:100])
+            remaining = sum(lighter.convert("L").histogram()[:100])
+            samples.append((box, crop, ink, remaining))
+        layers[letter] = samples
+
+    reference = [sample for letter, samples in layers.items() if letter not in answers for sample in samples]
+    ink = sum(sample[2] for sample in reference)
+    if not ink:
+        return
+    regular_weight = sum(sample[3] for sample in reference) / ink
+    for letter in answers:
+        samples = layers.get(letter, [])
+        ink = sum(sample[2] for sample in samples)
+        if ink and sum(sample[3] for sample in samples) / ink > regular_weight + 0.12:
+            for box, crop, _, _ in samples:
+                # Trim three quarters of a source pixel at each edge.
+                # Work above the original resolution to preserve small marks.
+                enlarged = crop.resize((crop.width * 4, crop.height * 4), Image.Resampling.BICUBIC)
+                thinned = enlarged.filter(ImageFilter.MaxFilter(7))
+                image.paste(thinned.resize(crop.size, Image.Resampling.LANCZOS), box[:2])
+
+
+def add_answer_count_at_eos(
+    image_path: Path,
+    remove_answer_line: bool = False,
+    timeout: int = 45,
+    *,
+    normalize_choice_weight: bool = False,
+) -> tuple[Image.Image, int]:
+    """Add a Choose-N label beside EOS-v2, inferred from the ``Đáp án`` line."""
+    executable = find_tesseract_executable()
+    if executable is None:
+        raise RuntimeError("Chưa tìm thấy Tesseract OCR. Hãy cài Tesseract OCR rồi mở lại tool.")
+    try:
+        result = subprocess.run(
+            [str(executable), str(image_path), "stdout", "-l", "eng", "--psm", "6", "tsv"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Tesseract đọc đáp án quá thời gian cho phép.") from exc
+    if result.returncode != 0:
+        error = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Tesseract gặp lỗi: {error}")
+
+    groups: dict[tuple[str, str, str, str], list[dict[str, str]]] = {}
+    decoded = result.stdout.decode("utf-8", errors="replace")
+    for row in csv.DictReader(io.StringIO(decoded), delimiter="\t"):
+        if row.get("level") != "5" or not row.get("text", "").strip():
+            continue
+        key = (row.get("page_num", ""), row.get("block_num", ""), row.get("par_num", ""), row.get("line_num", ""))
+        groups.setdefault(key, []).append(row)
+
+    eos_box: tuple[int, int, int, int] | None = None
+    answer_box: tuple[int, int, int, int] | None = None
+    answers: list[str] = []
+    choices: dict[str, list[tuple[int, int, int, int]]] = {}
+    current_choice: str | None = None
+    existing_count = False
+    for words in groups.values():
+        line_text = " ".join(word["text"].strip() for word in words)
+        normalized = _normalize_ocr_text(line_text)
+        box = (
+            min(int(word["left"]) for word in words),
+            min(int(word["top"]) for word in words),
+            max(int(word["left"]) + int(word["width"]) for word in words),
+            max(int(word["top"]) + int(word["height"]) for word in words),
+        )
+        if re.fullmatch(r"choose \d+ answers?", normalized):
+            existing_count = True
+        choice_match = re.match(r"^([A-Z])[.)]\s", line_text)
+        if eos_box and not answer_box and choice_match:
+            current_choice = choice_match[1]
+            choices[current_choice] = [box]
+        elif current_choice and not answer_box and not normalized.startswith("dap an"):
+            previous = choices[current_choice][-1]
+            if 0 <= box[1] - previous[3] <= max(6, (previous[3] - previous[1]) // 2):
+                choices[current_choice].append(box)
+            else:
+                current_choice = None
+        if re.search(r"\beos\s+v?2\b", normalized):
+            eos_box = (
+                min(int(word["left"]) for word in words),
+                min(int(word["top"]) for word in words),
+                max(int(word["left"]) + int(word["width"]) for word in words),
+                max(int(word["top"]) + int(word["height"]) for word in words),
+            )
+        answer_match = re.search(r"\bdap\s+an\s*:?\s*([a-z](?:[\s,;/+&-]*[a-z])*)\b", normalized)
+        if answer_match:
+            answer_box = (
+                min(int(word["left"]) for word in words),
+                min(int(word["top"]) for word in words),
+                max(int(word["left"]) + int(word["width"]) for word in words),
+                max(int(word["top"]) + int(word["height"]) for word in words),
+            )
+            for letter in re.findall(r"[a-z]", answer_match.group(1)):
+                upper = letter.upper()
+                if upper not in answers:
+                    answers.append(upper)
+
+    if eos_box is None:
+        raise ValueError("Không tìm thấy dòng EOS-v2.")
+    if not answers:
+        raise ValueError("Không đọc được đáp án ở dòng 'Đáp án:'.")
+
+    with Image.open(image_path) as source:
+        image = source.convert("RGB")
+    if normalize_choice_weight:
+        _normalize_choice_weight(image, choices, answers)
+    left, top, right, bottom = eos_box
+    badge_height = max(1, bottom - top)
+    draw = ImageDraw.Draw(image)
+    label = f"(Choose {len(answers)} {'answer' if len(answers) == 1 else 'answers'})"
+    font_size = max(12, round(badge_height * 1.25))
+    font_candidates = (
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf",
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "segoeui.ttf",
+    )
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont = ImageFont.load_default()
+    for font_path in font_candidates:
+        if font_path.is_file():
+            font = ImageFont.truetype(str(font_path), font_size)
+            break
+    text_box = draw.textbbox((0, 0), label, font=font)
+    text_width = text_box[2] - text_box[0]
+    text_height = text_box[3] - text_box[1]
+    text_x = right + round(badge_height * 1.7)
+    text_y = (top + bottom - text_height) // 2 - text_box[1]
+    if not existing_count and text_x + text_width <= image.width:
+        draw.text((text_x, text_y), label, font=font, fill=(25, 25, 25))
+
+    if remove_answer_line and answer_box is not None:
+        answer_height = max(1, answer_box[3] - answer_box[1])
+        padding = max(8, round(answer_height * 0.45))
+        draw.rectangle(
+        (
+                max(0, answer_box[0] - padding),
+                max(0, answer_box[1] - padding),
+                min(image.width, answer_box[2] + padding),
+                min(image.height, answer_box[3] + padding),
+            ),
+            fill=(255, 255, 255),
+        )
+    return image, len(answers)
+
+
 def ensure_ollama_server(endpoint: str = "http://127.0.0.1:11434") -> list[str]:
     try:
         return get_ollama_models(endpoint)

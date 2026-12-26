@@ -182,6 +182,8 @@ Trong tab **Tô màu vùng ảnh**, nạp ảnh preview rồi kéo chuột để
 
 Chế độ **Theo dòng chữ (Tesseract)** tự tìm dòng chứa cụm chữ đã nhập, mặc định là `Đáp án tham khảo`, rồi tô toàn bộ dòng kể cả ký tự đáp án A/B/C/... bằng màu đã chọn. Khoảng đệm quanh dòng có thể tùy chỉnh theo pixel. Nút **Xem vùng tìm được** hiển thị kết quả OCR trên ảnh preview trước khi áp dụng hàng loạt.
 
+Trong tab **Hiển thị số đáp án**, ứng dụng dùng Tesseract đọc dòng `Đáp án:`, đếm số ký tự đáp án rồi đặt `(Choose N answer)` hoặc `(Choose N answers)` bên phải nhãn `EOS-v2`. Có thể bật **Xóa dòng Đáp án bên dưới** khi không muốn giữ đáp án trên ảnh. Chức năng hỗ trợ mọi số lượng đáp án và tự bỏ qua ảnh không có nhãn `EOS-v2` để tránh sửa nhầm ảnh đã đúng định dạng.
+
 ### Làm sạch watermark xám nhạt
 
 Trong tab **Làm sạch watermark**, chọn thư mục nguồn rồi bấm **Nạp ảnh xem trước**. Ảnh gốc và kết quả được hiển thị cạnh nhau. Có hai preset: **Watermark nhạt** (`205–255`, độ lệch `3`) cho watermark nền sáng và **Logo xám đậm** (`160–255`, độ lệch `8`) cho logo cùng viền xám như ảnh JIT401/PRN222. Pixel trắng tuyệt đối được loại khỏi mask, còn viền watermark rất sáng đến mức 254 vẫn được làm sạch. Có thể tinh chỉnh độ sáng tối thiểu, tối đa và độ lệch màu. Bộ lọc ưu tiên bảo vệ vùng sát nét chữ tối để giữ khử răng cưa, đồng thời chỉ bảo vệ các đoạn ngang/dọc liên tục đủ dài để không nhận nhầm watermark rải rác thành khung. JPEG được xuất ở chất lượng 100 và không giảm mẫu màu để hạn chế làm mềm chữ. Khi logo nằm trực tiếp trên chữ, một phần logo có thể được giữ lại để tránh phá hỏng nội dung. Kết quả luôn được ghi sang thư mục khác để bảo vệ ảnh gốc và giữ nguyên kích thước ảnh.

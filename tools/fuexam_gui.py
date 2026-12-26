@@ -10,6 +10,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 from fuexam_core import (
     RenameItem,
+    add_answer_count_at_eos,
     apply_logo_watermark,
     clean_light_gray_watermarks,
     detect_question_with_ollama,
@@ -47,6 +48,7 @@ class FUExamApp(tk.Tk):
         self.shift_tab = ttk.Frame(notebook, padding=10)
         self.prefix_tab = ttk.Frame(notebook, padding=10)
         self.crop_tab = ttk.Frame(notebook, padding=10)
+        self.answer_count_tab = ttk.Frame(notebook, padding=10)
         notebook.add(self.rename_tab, text="AI đổi tên theo số câu")
         notebook.add(self.white_tab, text="Tô màu vùng ảnh")
         notebook.add(self.watermark_tab, text="Làm sạch watermark")
@@ -54,6 +56,7 @@ class FUExamApp(tk.Tk):
         notebook.add(self.shift_tab, text="Dịch số thứ tự")
         notebook.add(self.prefix_tab, text="Đổi prefix tên file")
         notebook.add(self.crop_tab, text="Cắt ảnh dài")
+        notebook.add(self.answer_count_tab, text="Hiển thị số đáp án")
         self._build_rename_tab()
         self._build_white_tab()
         self._build_watermark_tab()
@@ -61,6 +64,7 @@ class FUExamApp(tk.Tk):
         self._build_shift_tab()
         self._build_prefix_tab()
         self._build_crop_tab()
+        self._build_answer_count_tab()
         self.status = tk.StringVar(value="Sẵn sàng")
         ttk.Label(self, textvariable=self.status, anchor="w").pack(fill="x", padx=12, pady=(0, 8))
 
@@ -1271,6 +1275,209 @@ class FUExamApp(tk.Tk):
             text += f"\nĐã backup {collision_count} file trùng vào:\n{backup}"
         messagebox.showinfo("Hoàn tất", text)
         self.preview_prefix_rename()
+
+    def _build_answer_count_tab(self) -> None:
+        tab = self.answer_count_tab
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(5, weight=1)
+        self.answer_count_input = tk.StringVar()
+        self.answer_count_output = tk.StringVar()
+        self.answer_count_recursive = tk.BooleanVar(value=False)
+        self.answer_count_remove_answer = tk.BooleanVar(value=False)
+        self.answer_count_normalize_weight = tk.BooleanVar(value=False)
+        self.answer_count_preview_path: Path | None = None
+        self.answer_count_preview_source: Image.Image | None = None
+        self.answer_count_preview_result: Image.Image | None = None
+        self.answer_count_preview_photos: list[ImageTk.PhotoImage] = []
+
+        ttk.Label(tab, text="Thư mục nguồn:").grid(row=0, column=0, sticky="w", pady=5)
+        self._folder_picker(tab, self.answer_count_input, 0)
+        ttk.Label(tab, text="Thư mục kết quả:").grid(row=1, column=0, sticky="w", pady=5)
+        self._folder_picker(tab, self.answer_count_output, 1)
+        ttk.Label(
+            tab,
+            text=(
+                "Tự đọc dòng 'Đáp án:', đếm số lựa chọn rồi đặt '(Choose N answer/answers)' "
+                "bên phải EOS-v2. Ảnh không có EOS-v2 sẽ được bỏ qua."
+            ),
+            wraplength=900,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 12))
+        actions = ttk.Frame(tab)
+        actions.grid(row=3, column=0, columnspan=3, sticky="ew")
+        ttk.Checkbutton(
+            actions,
+            text="Bao gồm thư mục con",
+            variable=self.answer_count_recursive,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            actions,
+            text="Xóa dòng Đáp án bên dưới",
+            variable=self.answer_count_remove_answer,
+            command=self.refresh_answer_count_preview,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(
+            actions,
+            text="Bỏ in đậm lựa chọn",
+            variable=self.answer_count_normalize_weight,
+            command=self.refresh_answer_count_preview,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Button(
+            actions,
+            text="Nạp ảnh xem trước",
+            command=self.load_answer_count_preview,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Button(
+            actions,
+            text="Thêm số lượng đáp án",
+            command=self.run_answer_count,
+        ).pack(side="right")
+        ttk.Label(
+            tab,
+            text="Ví dụ: Đáp án: D → (Choose 1 answer) · Đáp án: ABC → (Choose 3 answers)",
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 6))
+
+        previews = ttk.Frame(tab)
+        previews.grid(row=5, column=0, columnspan=3, sticky="nsew")
+        previews.columnconfigure(0, weight=1)
+        previews.columnconfigure(1, weight=1)
+        previews.rowconfigure(1, weight=1)
+        ttk.Label(previews, text="Ảnh gốc", anchor="center").grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(previews, text="Kết quả xem trước", anchor="center").grid(row=0, column=1, sticky="ew", pady=(0, 4))
+        self.answer_count_original_canvas = tk.Canvas(
+            previews, background="#252525", highlightthickness=1, highlightbackground="#666",
+        )
+        self.answer_count_result_canvas = tk.Canvas(
+            previews, background="#252525", highlightthickness=1, highlightbackground="#666",
+        )
+        self.answer_count_original_canvas.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
+        self.answer_count_result_canvas.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
+        self.answer_count_original_canvas.bind("<Configure>", lambda _event: self.draw_answer_count_preview())
+        self.answer_count_result_canvas.bind("<Configure>", lambda _event: self.draw_answer_count_preview())
+
+    def load_answer_count_preview(self) -> None:
+        source = Path(self.answer_count_input.get())
+        if not source.is_dir():
+            messagebox.showerror("Lỗi", "Hãy chọn thư mục nguồn hợp lệ.")
+            return
+        files = list_images(source, self.answer_count_recursive.get())
+        if not files:
+            messagebox.showerror("Lỗi", "Không tìm thấy ảnh trong thư mục nguồn.")
+            return
+        path = files[0]
+        try:
+            result, count = add_answer_count_at_eos(
+                path,
+                remove_answer_line=self.answer_count_remove_answer.get(),
+                normalize_choice_weight=self.answer_count_normalize_weight.get(),
+            )
+        except Exception as exc:
+            messagebox.showwarning(
+                "Không thể tạo preview",
+                f"Ảnh đầu tiên ({path.name}) không xử lý được:\n{exc}",
+            )
+            return
+        with Image.open(path) as image:
+            self.answer_count_preview_source = image.convert("RGB")
+        self.answer_count_preview_path = path
+        self.answer_count_preview_result = result
+        if not self.answer_count_output.get():
+            self.answer_count_output.set(str(source.with_name(f"{source.name}_answer-count")))
+        self.draw_answer_count_preview()
+        self.status.set(f"Đang xem trước: {path.name} — {count} đáp án.")
+
+    def refresh_answer_count_preview(self) -> None:
+        if self.answer_count_preview_path is None:
+            return
+        try:
+            result, count = add_answer_count_at_eos(
+                self.answer_count_preview_path,
+                remove_answer_line=self.answer_count_remove_answer.get(),
+                normalize_choice_weight=self.answer_count_normalize_weight.get(),
+            )
+        except Exception as exc:
+            messagebox.showerror("Không thể cập nhật preview", str(exc))
+            return
+        self.answer_count_preview_result = result
+        self.draw_answer_count_preview()
+        self.status.set(f"Đã cập nhật preview: {count} đáp án.")
+
+    def draw_answer_count_preview(self) -> None:
+        if self.answer_count_preview_source is None or self.answer_count_preview_result is None:
+            return
+        self.answer_count_preview_photos = []
+        for canvas, image in (
+            (self.answer_count_original_canvas, self.answer_count_preview_source),
+            (self.answer_count_result_canvas, self.answer_count_preview_result),
+        ):
+            width = max(1, canvas.winfo_width())
+            height = max(1, canvas.winfo_height())
+            scale = min(width / image.width, height / image.height)
+            display_width = max(1, round(image.width * scale))
+            display_height = max(1, round(image.height * scale))
+            display = image.resize((display_width, display_height), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(display)
+            self.answer_count_preview_photos.append(photo)
+            canvas.delete("all")
+            canvas.create_image(width // 2, height // 2, image=photo, anchor="center")
+
+    def run_answer_count(self) -> None:
+        source = Path(self.answer_count_input.get())
+        if not source.is_dir():
+            messagebox.showerror("Lỗi", "Hãy chọn thư mục nguồn hợp lệ.")
+            return
+        output = (
+            Path(self.answer_count_output.get())
+            if self.answer_count_output.get()
+            else source.with_name(f"{source.name}_answer-count")
+        )
+        if output.resolve() == source.resolve():
+            messagebox.showerror("Lỗi", "Hãy chọn thư mục kết quả khác thư mục nguồn để bảo vệ ảnh gốc.")
+            return
+        files = list_images(source, self.answer_count_recursive.get())
+        if not files:
+            messagebox.showerror("Lỗi", "Không tìm thấy ảnh trong thư mục nguồn.")
+            return
+
+        changed: list[tuple[str, int]] = []
+        skipped: list[str] = []
+        errors: list[str] = []
+        try:
+            for path in files:
+                target = output / path.relative_to(source)
+                try:
+                    image, count = add_answer_count_at_eos(
+                        path,
+                        remove_answer_line=self.answer_count_remove_answer.get(),
+                        normalize_choice_weight=self.answer_count_normalize_weight.get(),
+                    )
+                except ValueError:
+                    skipped.append(path.name)
+                    continue
+                except Exception as exc:
+                    errors.append(f"{path.name}: {exc}")
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                suffix = target.suffix.lower()
+                if suffix in {".jpg", ".jpeg"}:
+                    kwargs = {"quality": 100, "subsampling": 0}
+                elif suffix == ".webp":
+                    kwargs = {"quality": 100}
+                else:
+                    kwargs = {}
+                image.save(target, **kwargs)
+                changed.append((path.name, count))
+        except Exception as exc:
+            messagebox.showerror("Xử lý thất bại", str(exc))
+            return
+
+        detail = f"Đã thêm số lượng đáp án cho {len(changed)}/{len(files)} ảnh vào:\n{output}"
+        if skipped:
+            detail += f"\n\nBỏ qua {len(skipped)} ảnh không có EOS-v2 hoặc không đọc được đáp án."
+        if errors:
+            detail += "\n\nLỗi:\n" + "\n".join(errors[:8])
+        messagebox.showinfo("Hoàn tất", detail)
+        self.status.set(f"Đã cập nhật {len(changed)} ảnh; bỏ qua {len(skipped)} ảnh.")
 
     def _build_crop_tab(self) -> None:
         tab = self.crop_tab
