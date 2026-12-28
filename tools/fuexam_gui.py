@@ -11,6 +11,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageTk
 from fuexam_core import (
     RenameItem,
     add_answer_count_at_eos,
+    crop_doi_fpt_question,
     apply_logo_watermark,
     clean_light_gray_watermarks,
     detect_question_with_ollama,
@@ -1284,6 +1285,7 @@ class FUExamApp(tk.Tk):
         self.answer_count_output = tk.StringVar()
         self.answer_count_recursive = tk.BooleanVar(value=False)
         self.answer_count_remove_answer = tk.BooleanVar(value=False)
+        self.answer_count_crop_doi_fpt = tk.BooleanVar(value=False)
         self.answer_count_normalize_weight = tk.BooleanVar(value=False)
         self.answer_count_preview_path: Path | None = None
         self.answer_count_preview_source: Image.Image | None = None
@@ -1329,13 +1331,13 @@ class FUExamApp(tk.Tk):
         ).pack(side="left", padx=(12, 0))
         ttk.Button(
             actions,
-            text="Thêm số lượng đáp án",
+            text="Xử lý toàn bộ ảnh",
             command=self.run_answer_count,
         ).pack(side="right")
-        ttk.Label(
-            tab,
-            text="Ví dụ: Đáp án: D → (Choose 1 answer) · Đáp án: ABC → (Choose 3 answers)",
-        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 6))
+        ttk.Checkbutton(
+            tab, text="Cắt đáp án tham khảo và xóa logo Dơi FPT",
+            variable=self.answer_count_crop_doi_fpt, command=self.refresh_answer_count_preview,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 8))
 
         previews = ttk.Frame(tab)
         previews.grid(row=5, column=0, columnspan=3, sticky="nsew")
@@ -1355,6 +1357,16 @@ class FUExamApp(tk.Tk):
         self.answer_count_original_canvas.bind("<Configure>", lambda _event: self.draw_answer_count_preview())
         self.answer_count_result_canvas.bind("<Configure>", lambda _event: self.draw_answer_count_preview())
 
+    def _process_answer_count_image(self, path: Path) -> tuple[Image.Image, str]:
+        if self.answer_count_crop_doi_fpt.get():
+            return crop_doi_fpt_question(path), "Đã cắt phần đáp án tham khảo."
+        image, count = add_answer_count_at_eos(
+            path,
+            remove_answer_line=self.answer_count_remove_answer.get(),
+            normalize_choice_weight=self.answer_count_normalize_weight.get(),
+        )
+        return image, f"{count} đáp án."
+
     def load_answer_count_preview(self) -> None:
         source = Path(self.answer_count_input.get())
         if not source.is_dir():
@@ -1366,11 +1378,7 @@ class FUExamApp(tk.Tk):
             return
         path = files[0]
         try:
-            result, count = add_answer_count_at_eos(
-                path,
-                remove_answer_line=self.answer_count_remove_answer.get(),
-                normalize_choice_weight=self.answer_count_normalize_weight.get(),
-            )
+            result, description = self._process_answer_count_image(path)
         except Exception as exc:
             messagebox.showwarning(
                 "Không thể tạo preview",
@@ -1384,23 +1392,19 @@ class FUExamApp(tk.Tk):
         if not self.answer_count_output.get():
             self.answer_count_output.set(str(source.with_name(f"{source.name}_answer-count")))
         self.draw_answer_count_preview()
-        self.status.set(f"Đang xem trước: {path.name} — {count} đáp án.")
+        self.status.set(f"Đang xem trước: {path.name} — {description}")
 
     def refresh_answer_count_preview(self) -> None:
         if self.answer_count_preview_path is None:
             return
         try:
-            result, count = add_answer_count_at_eos(
-                self.answer_count_preview_path,
-                remove_answer_line=self.answer_count_remove_answer.get(),
-                normalize_choice_weight=self.answer_count_normalize_weight.get(),
-            )
+            result, description = self._process_answer_count_image(self.answer_count_preview_path)
         except Exception as exc:
             messagebox.showerror("Không thể cập nhật preview", str(exc))
             return
         self.answer_count_preview_result = result
         self.draw_answer_count_preview()
-        self.status.set(f"Đã cập nhật preview: {count} đáp án.")
+        self.status.set(f"Đã cập nhật preview. {description}")
 
     def draw_answer_count_preview(self) -> None:
         if self.answer_count_preview_source is None or self.answer_count_preview_result is None:
@@ -1439,20 +1443,16 @@ class FUExamApp(tk.Tk):
             messagebox.showerror("Lỗi", "Không tìm thấy ảnh trong thư mục nguồn.")
             return
 
-        changed: list[tuple[str, int]] = []
+        changed = 0
         skipped: list[str] = []
         errors: list[str] = []
         try:
             for path in files:
                 target = output / path.relative_to(source)
                 try:
-                    image, count = add_answer_count_at_eos(
-                        path,
-                        remove_answer_line=self.answer_count_remove_answer.get(),
-                        normalize_choice_weight=self.answer_count_normalize_weight.get(),
-                    )
-                except ValueError:
-                    skipped.append(path.name)
+                    image, _ = self._process_answer_count_image(path)
+                except ValueError as exc:
+                    skipped.append(f"{path.name}: {exc}")
                     continue
                 except Exception as exc:
                     errors.append(f"{path.name}: {exc}")
@@ -1466,18 +1466,18 @@ class FUExamApp(tk.Tk):
                 else:
                     kwargs = {}
                 image.save(target, **kwargs)
-                changed.append((path.name, count))
+                changed += 1
         except Exception as exc:
             messagebox.showerror("Xử lý thất bại", str(exc))
             return
 
-        detail = f"Đã thêm số lượng đáp án cho {len(changed)}/{len(files)} ảnh vào:\n{output}"
+        detail = f"Đã xử lý {changed}/{len(files)} ảnh vào:\n{output}"
         if skipped:
-            detail += f"\n\nBỏ qua {len(skipped)} ảnh không có EOS-v2 hoặc không đọc được đáp án."
+            detail += f"\n\nBỏ qua {len(skipped)} ảnh:\n" + "\n".join(skipped[:8])
         if errors:
             detail += "\n\nLỗi:\n" + "\n".join(errors[:8])
         messagebox.showinfo("Hoàn tất", detail)
-        self.status.set(f"Đã cập nhật {len(changed)} ảnh; bỏ qua {len(skipped)} ảnh.")
+        self.status.set(f"Đã cập nhật {changed} ảnh; bỏ qua {len(skipped)} ảnh.")
 
     def _build_crop_tab(self) -> None:
         tab = self.crop_tab

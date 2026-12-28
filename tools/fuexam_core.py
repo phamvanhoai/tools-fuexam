@@ -465,6 +465,43 @@ def locate_text_lines_with_tesseract(
     return matches
 
 
+def crop_doi_fpt_question(image_path: Path) -> Image.Image:
+    """Remove the reference-answer panel and clean the Dơi FPT exam layout."""
+    lines = locate_text_lines_with_tesseract(image_path, "Đáp án tham khảo")
+    with Image.open(image_path) as source:
+        image = source.convert("RGB")
+    headings = [
+        top for _, top, _, _, text in lines
+        if top > image.height // 2 and _normalize_ocr_text(text).startswith("dap an tham khao")
+    ]
+    if not headings:
+        raise ValueError("Không tìm thấy dòng Đáp án tham khảo ở nửa dưới ảnh.")
+
+    heading = min(headings)
+    width = image.width
+    scale = width / 1800
+    # Prefer the full-width green separator directly above the heading.
+    cut = heading
+    for y in range(heading - 1, max(0, heading - round(55 * scale)), -1):
+        pixels = list(image.crop((0, y, width, y + 1)).getdata())
+        if sum(g > r + 35 and g > b + 15 for r, g, b in pixels[::8]) >= len(pixels[::8]) * 0.8:
+            cut = y
+    image = clean_light_gray_watermarks(image.crop((0, 0, width, cut)), 228, 12)
+
+    # In this layout the outlined logo crosses the bottom frame line.
+    # Copy a nearby clean section row by row to preserve that line.
+    left, right = round(1360 * scale), round(1670 * scale)
+    top, bottom = cut - round(156 * scale), cut - round(60 * scale)
+    if top >= 0 and right > left and bottom > top:
+        logo_region = image.crop((left, top, right, bottom))
+        guide = image.crop((round(1320 * scale), top, round(1320 * scale) + 1, bottom))
+        guide_levels = guide.convert("L").getextrema()
+        logo_levels = logo_region.convert("L").getextrema()
+        if logo_levels[0] >= 105 and 175 <= guide_levels[0] <= 232:
+            image.paste(guide.resize((right - left, bottom - top)), (left, top))
+    return image
+
+
 def _normalize_choice_weight(
     image: Image.Image,
     choices: dict[str, list[tuple[int, int, int, int]]],
