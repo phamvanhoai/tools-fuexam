@@ -12,6 +12,7 @@ from fuexam_core import (
     RenameItem,
     add_answer_count_at_eos,
     crop_doi_fpt_question,
+    crop_shark_question,
     apply_logo_watermark,
     clean_light_gray_watermarks,
     detect_question_with_ollama,
@@ -1285,7 +1286,7 @@ class FUExamApp(tk.Tk):
         self.answer_count_output = tk.StringVar()
         self.answer_count_recursive = tk.BooleanVar(value=False)
         self.answer_count_remove_answer = tk.BooleanVar(value=False)
-        self.answer_count_crop_doi_fpt = tk.BooleanVar(value=False)
+        self.answer_count_mode = tk.StringVar(value="count")
         self.answer_count_normalize_weight = tk.BooleanVar(value=False)
         self.answer_count_preview_path: Path | None = None
         self.answer_count_preview_source: Image.Image | None = None
@@ -1334,10 +1335,17 @@ class FUExamApp(tk.Tk):
             text="Xử lý toàn bộ ảnh",
             command=self.run_answer_count,
         ).pack(side="right")
-        ttk.Checkbutton(
-            tab, text="Cắt đáp án tham khảo và xóa logo Dơi FPT",
-            variable=self.answer_count_crop_doi_fpt, command=self.refresh_answer_count_preview,
-        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 8))
+        modes = ttk.Frame(tab)
+        modes.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 8))
+        for value, label in (
+            ("count", "Hiển thị số đáp án"),
+            ("doi", "Cắt đáp án và xóa logo Dơi FPT"),
+            ("shark", "Cắt theo khung SHARK"),
+        ):
+            ttk.Radiobutton(
+                modes, text=label, value=value, variable=self.answer_count_mode,
+                command=self.refresh_answer_count_preview,
+            ).pack(side="left", padx=(0, 12))
 
         previews = ttk.Frame(tab)
         previews.grid(row=5, column=0, columnspan=3, sticky="nsew")
@@ -1358,7 +1366,9 @@ class FUExamApp(tk.Tk):
         self.answer_count_result_canvas.bind("<Configure>", lambda _event: self.draw_answer_count_preview())
 
     def _process_answer_count_image(self, path: Path) -> tuple[Image.Image, str]:
-        if self.answer_count_crop_doi_fpt.get():
+        if self.answer_count_mode.get() == "shark":
+            return crop_shark_question(path), "Đã cắt theo khung SHARK."
+        if self.answer_count_mode.get() == "doi":
             return crop_doi_fpt_question(path), "Đã cắt phần đáp án tham khảo."
         image, count = add_answer_count_at_eos(
             path,

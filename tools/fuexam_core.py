@@ -465,6 +465,92 @@ def locate_text_lines_with_tesseract(
     return matches
 
 
+def crop_shark_question(image_path: Path) -> Image.Image:
+    """Find the bright question panel and its surrounding frame."""
+    with Image.open(image_path) as source:
+        image = source.convert("RGB")
+    width, height = image.size
+    red, green, blue = image.split()
+    low = ImageChops.darker(red, ImageChops.darker(green, blue))
+    high = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    white = ImageChops.multiply(
+        low.point(lambda value: 255 if value >= 242 else 0),
+        ImageChops.subtract(high, low).point(lambda value: 255 if value <= 7 else 0),
+    )
+
+    def spans(profile: Image.Image, minimum: int) -> list[tuple[int, int]]:
+        return [
+            match.span() for match in re.finditer(
+                b"\\xff+", profile.point(lambda value: 255 if value >= 135 else 0).tobytes(),
+            ) if match.end() - match.start() >= minimum
+        ]
+
+    row_profile = white.crop((width // 4, 0, width * 3 // 4, height)).resize((1, height), Image.Resampling.BOX)
+    gap = max(3, round(height * 0.009) | 1)
+    vertical = spans(row_profile.filter(ImageFilter.MaxFilter(gap)).filter(ImageFilter.MinFilter(gap)), height // 14)
+    vertical = [(top, bottom) for top, bottom in vertical if top > gap and bottom < height - gap]
+    if not vertical:
+        raise ValueError("Không xác định được hai cạnh ngang của khung SHARK.")
+    top = vertical[0][0]
+    band = white.crop((0, top, width, min(height, top + max(4, width // 35))))
+    horizontal = spans(band.resize((width, 1), Image.Resampling.BOX), width // 2)
+    if len(horizontal) != 1:
+        raise ValueError("Không xác định được hai cạnh dọc của khung SHARK.")
+    left, right = horizontal[0]
+    reach = max(3, round(width * 0.017))
+    inset = max(3, width // 95)
+    rail = white.crop((right - inset, top, right - inset // 2, height))
+    rail_profile = rail.resize((1, rail.height), Image.Resampling.BOX)
+    rail_spans = spans(rail_profile.filter(ImageFilter.MaxFilter(gap)).filter(ImageFilter.MinFilter(gap)), height // 8)
+    if not rail_spans or rail_spans[0][0] > reach:
+        raise ValueError("Không tìm thấy mép dưới của khung SHARK.")
+    bottom = top + rail_spans[0][1]
+
+    def edge(profile: Image.Image, start: int, stop: int, inward: int, fallback: int | None = None) -> int:
+        values = profile.tobytes()
+        step = max(1, width // 1100)
+        candidates = range(max(step, start), min(len(values) - step, stop))
+        def contrast(index: int) -> int:
+            return values[index + inward * step] - values[index]
+        index = max(candidates, key=contrast, default=None)
+        if index is None or contrast(index) < 3:
+            if fallback is not None:
+                return fallback
+            raise ValueError("Không tìm thấy viền khung SHARK đủ rõ.")
+        return index
+
+    gray = image.convert("L")
+    x_profile = gray.crop((0, top + reach, width, bottom - reach))
+    y_profile = gray.crop((left + (right - left) // 5, 0, right - (right - left) // 5, height))
+    x_profile = x_profile.resize((width, 1), Image.Resampling.BOX)
+    y_profile = y_profile.resize((1, height), Image.Resampling.BOX)
+    # Alternate SHARK panels are white cards without a dark outline.
+    # Check the narrow left/right rails for that layout's outer white edges.
+    if right - left < width * 0.72:
+        card_profile = white.crop((0, top + reach, width, bottom - reach))
+        cards = spans(card_profile.resize((width, 1), Image.Resampling.BOX), width // 2)
+        if len(cards) == 1:
+            card_left, card_right = cards[0]
+            margin = max(2, round(width * 0.004))
+            return image.crop((
+                max(0, card_left - margin), max(0, top - margin),
+                min(width, card_right + margin), min(height, bottom + margin),
+            ))
+    frame_left = edge(x_profile, left - width // 6, left, 1)
+    frame_right = edge(x_profile, right, right + width // 13, -1) + 1
+    frame_top = edge(y_profile, top - reach, top + reach // 3, 1)
+    # Measure the bottom along the blank gutter beside the choices. The
+    # initial estimate can stop at a long question line or an answer row.
+    gutter = white.crop((frame_right - 2 * inset, top, frame_right - 3 * inset // 2, height))
+    gutter_profile = gutter.resize((1, gutter.height), Image.Resampling.BOX)
+    gutter_spans = spans(gutter_profile.filter(ImageFilter.MaxFilter(gap)).filter(ImageFilter.MinFilter(gap)), height // 8)
+    if not gutter_spans or gutter_spans[0][0] > reach:
+        raise ValueError("Không xác nhận được mép dưới của khung SHARK.")
+    bottom = top + gutter_spans[0][1]
+    frame_bottom = edge(y_profile, bottom - reach // 2, bottom + reach, -1) + 1
+    return image.crop((frame_left, frame_top, frame_right, frame_bottom))
+
+
 def crop_doi_fpt_question(image_path: Path) -> Image.Image:
     """Remove the reference-answer panel and clean the Dơi FPT exam layout."""
     lines = locate_text_lines_with_tesseract(image_path, "Đáp án tham khảo")
